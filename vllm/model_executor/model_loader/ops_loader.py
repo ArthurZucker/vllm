@@ -5,13 +5,17 @@ source sharded on read by the placement vLLM records on the param (`VllmShard`).
 What a checkpoint becomes is written in `conversion_mapping.py`; nothing is inferred.
 """
 
+import math
 import re
 from collections.abc import Callable, Iterable
 from contextlib import contextmanager
 from copy import deepcopy
+from functools import cache
 
 import torch
 from torch import nn
+from torch.distributed.device_mesh import DeviceMesh
+from torch.distributed.tensor import Replicate, Shard
 from transformers.core_model_loading import (
     ConversionOps,
     Transpose,
@@ -19,11 +23,17 @@ from transformers.core_model_loading import (
     WeightTransform,
     convert_and_load_state_dict_in_model,
 )
+from transformers.distributed.sharding_utils import (
+    DtensorShardOperation,
+    FusedShardOperation,
+)
 from transformers.modeling_utils import LoadStateDictConfig
 
 from vllm.distributed import (
+    get_ep_group,
     get_tensor_model_parallel_rank,
     get_tensor_model_parallel_world_size,
+    get_tp_group,
     model_parallel_is_initialized,
 )
 from vllm.logger import init_logger
@@ -89,6 +99,143 @@ def _replicas(layer: nn.Module, shard) -> int:
     if isinstance(layer, QKVParallelLinear) and shard in ("k", "v"):
         return layer.num_kv_head_replicas
     return 1
+
+
+def _plain(param) -> bool:
+    """`param` is its checkpoint tensor sharded one way: no padding, retyping, load
+    op, replica or partial row, which all need more than one `Shard` to say."""
+    return (
+        param.dtype in (torch.float16, torch.bfloat16, torch.float32)
+        and not getattr(param, "partial", False)
+        and not getattr(param, "fill_on_reload", False)
+        and not getattr(param, "load_ops", None)
+        and not getattr(param, "keeps_sent_dtype", None)
+        and getattr(param, "shard_replicas", None) is None
+    )
+
+
+def _sharded(layer, leaf, param, index: int, sources: int):
+    """`(mesh, placements)` of one source of `param`, or a `FusedShard` for a param
+    the checkpoint stores fused, or `None` for a layout a placement cannot say
+    (padding, an expert map, `VllmShard` keeps those).
+
+    `index` is the source's position in the converter's `source_patterns`: the q, k
+    or v rows of a fused projection are the same param, sharded by different rules.
+    """
+    if not _plain(param) or not model_parallel_is_initialized():
+        return None
+    if type(layer) is QKVParallelLinear:  # the fused q/k/v rows, all on dim 0
+        group = get_tp_group()
+        if (
+            layer.tp_size > 1
+            and (layer.tp_size, layer.tp_rank)
+            == (group.world_size, group.rank_in_group)
+            and getattr(layer, "shard_replicas", None) is None
+            and getattr(param, "output_dim", 0) == 0
+        ):
+            if sources == 1:  # q | k | v in one checkpoint tensor: a rule each
+                return _fused_qkv(layer, param, group)
+            if index == 0:  # q: rank r owns the r-th block of q heads
+                return group, [Shard(0)]
+            # k/v: rank r owns KV head r // replicas, on the (heads, replicas) mesh
+            return _unit_mesh(group, layer.total_num_kv_heads), [Shard(0), Replicate()]
+        return None
+    moe = getattr(layer, "moe_config", None)
+    if moe is None or leaf not in ("w13_weight", "w2_weight"):
+        return None
+    config = moe.moe_parallel_config
+    manager = getattr(layer, "expert_map_manager", None)
+    if (
+        getattr(manager, "placement_strategy", "linear")
+        != "linear"  # not round_robin / EPLB
+        or getattr(manager, "num_redundant_experts", 0) != 0
+        or getattr(param, "expert_dim", None) != 0
+        or getattr(param, "shard_dim", None) is None
+        # this rank's experts are the plain `ep_rank * local_experts` block
+        or moe.num_local_experts * config.ep_size != moe.num_experts
+    ):
+        return None
+    if config.use_ep:  # the experts on the EP group
+        group, dim, ranks = (
+            get_ep_group(),
+            param.expert_dim,
+            (config.ep_size, config.ep_rank),
+        )
+    elif config.tp_size > 1:  # the intermediate size on the TP group
+        group, dim, ranks = (
+            get_tp_group(),
+            param.shard_dim,
+            (config.tp_size, config.tp_rank),
+        )
+    else:
+        return None
+    if ranks != (group.world_size, group.rank_in_group):
+        return None
+    return group, [Shard(dim)]
+
+
+def _global_shape(shape, mesh: DeviceMesh, placements) -> tuple[int, ...]:
+    """The checkpoint's shape of a param this rank holds a shard of"""
+    shape = list(shape)
+    for mesh_dim, placement in enumerate(placements):
+        if (dim := getattr(placement, "dim", None)) is not None:
+            shape[dim % len(shape)] *= mesh.shape[mesh_dim]
+    return tuple(shape)
+
+
+@cache
+def _mesh(group) -> DeviceMesh:
+    """`group`'s ranks as Transformers' placements read them"""
+    return DeviceMesh.from_group(group.device_group, current_platform.device_type)
+
+
+@cache
+def _unit_mesh(group, units: int) -> DeviceMesh:
+    """`group`'s ranks as `(units, replicas)`, so a rank's unit is `rank // replicas`
+    (Transformers' `unit_colwise`: every rank owns whole heads, replicas share one).
+    No process groups: shard-on-read only reads the mesh's shape and coordinates."""
+    mesh = _mesh(group)
+    groups = math.gcd(units, mesh.shape[0])
+    replicas = mesh.shape[0] // groups
+    return DeviceMesh(
+        current_platform.device_type,
+        mesh.mesh.reshape(groups, replicas),
+        mesh_dim_names=("unit", "unit_replicate"),
+        _init_backend=False,
+    )
+
+
+def _fused_qkv(layer, param, group) -> FusedShardOperation:
+    """A checkpoint whose `qkv_proj` holds q, k and v: `[Shard(0), Unit(0), Unit(0)]`,
+    one segment per shard id, each on the mesh its rule needs."""
+    units = {
+        "q": layer.total_num_heads,
+        "k": layer.total_num_kv_heads,
+        "v": layer.total_num_kv_heads,
+    }
+    segments = []
+    for shard in layer.shard_ids:
+        # the checkpoint's rows of this shard (a replica keeps its copy of them)
+        replicas = _replicas(layer, shard)
+        rows = layer._get_shard_size_mapping(shard) * layer.tp_size // replicas
+        if replicas == 1:
+            mesh, placements = _mesh(group), [Shard(0)]
+        else:  # k/v: whole heads, replicated over the ranks that share one
+            mesh = _unit_mesh(group, units.get(shard, rows))
+            placements = [Shard(0), Replicate()]
+        shape = (rows, *param.shape[1:])
+        segments.append((rows, DtensorShardOperation(shape, mesh, placements)))
+    return FusedShardOperation(segments)
+
+
+def _dtensor_op(param, mesh_or_group, placements) -> DtensorShardOperation:
+    """Transformers' shard-on-read of `param`, on the shape its checkpoint holds"""
+    mesh = (
+        mesh_or_group if isinstance(mesh_or_group, DeviceMesh) else _mesh(mesh_or_group)
+    )
+    return DtensorShardOperation(
+        _global_shape(param.shape, mesh, placements), mesh, placements
+    )
 
 
 class VllmShard:
@@ -430,6 +577,22 @@ def load_with_ops(
         # read along (`conversion.ReadAlong`): each weight source, then its scales
         along = getattr(converter, "along", 1)
         shards = getattr(converter, "shards", None)
+        n_sources = len(sources) // along
+        # a layout one placement per dim says (or one segment per shard id, for a
+        # param the checkpoint stores fused): Transformers shards the source on
+        # read, on the whole checkpoint shape (this rank holds a shard of `param`)
+        if along == 1 and (shards is None or set(shards) == {1} or n_sources == 1):
+            placed = _sharded(
+                model.get_submodule(target.rpartition(".")[0]),
+                target.rpartition(".")[2],
+                param,
+                index // along,
+                n_sources,
+            )
+            if isinstance(placed, FusedShardOperation):
+                return placed
+            if placed is not None:
+                return _dtensor_op(param, *placed)
         return VllmShard(
             model,
             target,
